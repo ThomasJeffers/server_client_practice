@@ -10,11 +10,10 @@
 // same schema with psql (see schema_postgres.sql).
 //
 // v5 additions / notes:
-//   - Legacy --client-pub / --unwrap-pub options are still parsed and checked
-//     for distinct fingerprints for command-line compatibility. They are NOT
-//     used by this v9 grant path. AUTH verifies the per-connection ephemeral
-//     public key sent in MSG_AUTH_EXEC_REQ; the product AES key is wrapped to
-//     that key (RSA-OAEP), or to the per-session ECDH key (AEAD).
+//   - Dual public keys expected in production:
+//       --client-pub   (token signing / AUTH key)
+//       --unwrap-pub   (token product-unwrap key)
+//     Reject configuration when the two public keys are identical.
 //   - Run Permit should bind package_hash = SHA256(wrapped_key || nonce || ct || tag)
 //   - Pre-auth frame size limits (see include/protocol.hpp)
 //   - Latency / token-response strike system retained from Arch2
@@ -28,19 +27,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <ctime>
-#include <iterator>
-#include <stdexcept>
-#include <utility>
 #include <thread>
 #include <mutex>
 #include <unordered_set>
 #include <unordered_map>
-#include <map>
-#include <memory>
-#include <tuple>
-#include <set>
 #include <algorithm>
 #include <queue>
 #include <deque>
@@ -48,6 +39,37 @@
 #include <condition_variable>
 #include <chrono>
 #include <atomic>
+#include <filesystem>
+#include <memory>
+#include <tuple>
+#include <set>
+#include <map>
+#include <iterator>
+#include <stdexcept>
+#include <netinet/tcp.h>
+#include <nlohmann/json.hpp>
+
+// Server-side response-time policy (measured on server, not reported by client).
+// AUTH: time from CHALLENGE_RESP send → AUTH_REQ fully received.
+// HEARTBEAT: (time since last RATCHET_RESP) - expected 5000ms interval ≈ sign+RTT residual.
+// Defaults sized for local USB + LAN; raise for WireGuard / higher RTT paths.
+// Override at runtime: --max-token-ms N   --token-strikes N
+static uint32_t TOKEN_RESPONSE_MAX_MS = 800;
+static int      TOKEN_HINT_STRIKES_MAX = 5;
+static const int HB_EXPECTED_INTERVAL_MS = 5000;
+static const size_t MAX_RELEASE_FILE_BYTES = 128u * 1024u * 1024u;
+// Multi-client / multi-session (lab-friendly defaults)
+static size_t SERVER_WORKERS = 32;
+static int MAX_CLIENTS  = 4;   // max distinct enrolled fingerprints
+static int MAX_SESSIONS = 4;   // max concurrent active executions
+static int g_active_sessions = 0;
+static bool VERBOSE_TIMER = false; // gap/residual logs only if true or residual high
+
+
+static int64_t steady_ms_now() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -61,31 +83,7 @@
 #include <openssl/x509.h>
 #include <openssl/sha.h>
 #include <openssl/kdf.h>
-#include <filesystem>
-#include <unordered_set>
-#include <nlohmann/json.hpp>
 #include "sqlite3_min.h"
-
-// Server-side response-time policy (measured on server, not reported by client).
-// AUTH: time from CHALLENGE_RESP send → AUTH_REQ fully received.
-// HEARTBEAT: (time since last RATCHET_RESP) - expected 5000ms interval ≈ sign+RTT residual.
-// Defaults sized for local USB + LAN; raise for WireGuard / higher RTT paths.
-// Override at runtime: --max-token-ms N   --token-strikes N
-static uint32_t TOKEN_RESPONSE_MAX_MS = 800;
-static int      TOKEN_HINT_STRIKES_MAX = 5;
-static const int HB_EXPECTED_INTERVAL_MS = 5000;
-static const size_t MAX_RELEASE_FILE_BYTES = 64u * 1024u * 1024u; // matches current client frame limits
-// Multi-client / multi-session (lab-friendly defaults)
-static int MAX_CLIENTS = 64;  // max distinct enrolled fingerprints
-static int MAX_SESSIONS = 16; // max concurrent active executions
-static size_t SERVER_WORKERS = 32;
-static int g_active_sessions = 0;
-static bool VERBOSE_TIMER = false; // gap/residual logs only if true or residual high
-static int64_t steady_ms_now() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
-
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -95,29 +93,15 @@ enum MsgType : uint8_t {
     MSG_CHALLENGE_RESP = 2,
     MSG_AUTH_EXEC_REQ  = 3,
     MSG_AUTH_EXEC_RESP = 4,
-    MSG_RATCHET_REQ    = 5,
-    MSG_RATCHET_RESP   = 6,
+    // 5 and 6 are reserved (heartbeat/ratchet removed from the protocol).
     MSG_DEP_REQ        = 7,
     MSG_DEP_RESP       = 8,
     MSG_KEY_EXCH_REQ   = 9,
     MSG_KEY_EXCH_RESP  = 10,
     MSG_SECURITY_EVENT = 11,
     MSG_PROD_SLCT_REQ  = 12,
-    MSG_PROD_SLCT_RESP = 13,
-    MSG_BENCH_MODE_REQ = 14,
-    MSG_BENCH_EXEC_REQ = 15,
-    MSG_BENCH_MODE_RESP = 16
+    MSG_PROD_SLCT_RESP = 13
 };
-
-// Explicitly opt-in, lab-only execution profiles. Default profile is unchanged.
-static bool g_allow_benchmark_modes = false;
-static constexpr uint8_t BENCH_F_KEY_EXCHANGE = 0x01;
-static constexpr uint8_t BENCH_F_AUTH         = 0x02;
-static constexpr uint8_t BENCH_F_IS_SO        = 0x04;
-static constexpr uint8_t BENCH_F_MEMFD        = 0x08;
-static constexpr uint8_t BENCH_F_DEPS_LOCAL   = 0x10;
-static constexpr uint8_t BENCH_F_DEFAULT = BENCH_F_KEY_EXCHANGE | BENCH_F_AUTH |
-                                           BENCH_F_IS_SO | BENCH_F_MEMFD;
 
 struct StaticFingerprint {
     std::string motherboard_serial;
@@ -152,14 +136,14 @@ struct LicenseState {
     bool active_session = false; // legacy; prefer g_active_sessions
     bool revoked = false;
     std::string allowed_ip = "";
-    std::string activation_code = "";
+    std::string activation_code = "ACT-2026-9981";
     bool activation_code_used = false;
     StaticFingerprint registered_static_fp;
     std::vector<uint8_t> registered_token_pub_der;
     uint64_t expected_seq = 0;
     uint8_t expected_ratchet_challenge[32];
     std::unordered_set<std::string> consumed_challenges_hex;
-    SessionRecord pending_session{};
+    std::unordered_map<std::string, SessionRecord> pending_sessions; // key = hex(session_id)
 };
 
 // ---------------------------------------------------------------------------
@@ -204,38 +188,34 @@ static bool read_buf(std::ifstream& in, std::vector<uint8_t>& b) {
     return true;
 }
 
+bool save_license_state();
 bool load_license_state();
 
 struct ProductPackage {
-    // Immutable release snapshot selected independently by every connection.
     std::string product_name;
     std::string variant;
     std::string version;
 
-    // Main library is sent by the existing AUTH response.
     std::vector<uint8_t> main_binary;
-    std::string main_name; // exact logical path from runtime.library
+    std::string main_name;
 
-    // Variant/version-specific templates, returned under these exact names.
     std::vector<uint8_t> dependency_template;
     std::vector<uint8_t> execution_template;
 
-    // Files keyed by their exact logical path from server_files[].path.
-    // A logical general/<version>/... path can resolve physically under the
-    // product's general/<version>/ directory without changing the wire name.
+    // logical path -> bytes (includes dependency_template.json / execution_template.json)
     std::unordered_map<std::string, std::vector<uint8_t>> files;
 };
 
 using ReleaseKey = std::tuple<std::string, std::string, std::string>;
 using ProductCatalog = std::map<ReleaseKey, std::shared_ptr<const ProductPackage>>;
 
-std::mutex g_mtx;
 std::mutex g_db_mtx;
+std::mutex g_mtx;
 LicenseState g_lic;
 ProductCatalog g_catalog;
 
 // v5: Dual token public keys (production)
-// client_auth_pub  = used to verify AUTH / ratchet signatures from the token
+// client_auth_pub  = used to verify AUTH signatures from the token
 // product_unwrap_pub = used to RSA-wrap the per-grant product AES key
 EVP_PKEY* g_client_auth_pub = nullptr;
 EVP_PKEY* g_product_unwrap_pub = nullptr;
@@ -270,10 +250,10 @@ static bool rsa_oaep_encrypt_spki(const std::vector<uint8_t>& spki,
     EVP_PKEY* pub = d2i_PUBKEY(nullptr, &p, (long)spki.size());
     if (!pub) return false;
     EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(pub, nullptr);
-    bool ok = ctx && EVP_PKEY_encrypt_init(ctx) == 1 &&
-	      EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) == 1 &&
-              EVP_PKEY_CTX_set_rsa_oaep_md(ctx, EVP_sha256()) == 1 &&
-              EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, EVP_sha256()) == 1;
+    bool ok = EVP_PKEY_decrypt_init(ctx) == 1 &&
+          EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) == 1 &&
+          EVP_PKEY_CTX_set_rsa_oaep_md(ctx, EVP_sha256()) == 1 &&
+          EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, EVP_sha256()) == 1;
     size_t outlen = 0;
     ok = ok && EVP_PKEY_encrypt(ctx, nullptr, &outlen, pt, pt_len) == 1;
     ct.resize(outlen);
@@ -308,7 +288,6 @@ std::string pubkey_fingerprint_hex(EVP_PKEY* pkey) {
     }
     return h;
 }
-
 // Caller must hold g_mtx. This keeps the legacy audit snapshot update and
 // its SQLite write atomic with respect to other AUTH handlers.
 static bool save_license_state_locked() {
@@ -347,7 +326,6 @@ static bool save_license_state_locked() {
 }
 
 bool load_license_state() {
-    std::lock_guard<std::mutex> db_lock(g_db_mtx);
     if (!g_db) return false;
     const char* sql = "SELECT enrolled, revoked, activation_code_used, allowed_ip, activation_code,"
         " mb_serial, bios_uuid, vm_gen_id, cpuid, pci_topo, mac_addr, machine_id,"
@@ -397,16 +375,13 @@ bool db_exec(const char* sql) {
         return false;
     }
     return true;
-};
+}
 
 bool db_open(const char* path) {
-    if (sqlite3_open_v2(path, &g_db,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
-            nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(path, &g_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
         std::cerr << "[-] sqlite open failed\n";
         return false;
     }
-
     const char* schema =
         "CREATE TABLE IF NOT EXISTS license_state ("
         "  id INTEGER PRIMARY KEY CHECK (id = 1),"
@@ -449,38 +424,93 @@ bool db_open(const char* path) {
         "  auth_ok_count INTEGER NOT NULL DEFAULT 0,"
         "  auth_deny_count INTEGER NOT NULL DEFAULT 0,"
         "  last_seen_ts INTEGER"
-        ");";
-
-    if (sqlite3_exec(g_db, schema, nullptr, nullptr, nullptr) != SQLITE_OK) {
-        std::cerr << "[-] sqlite schema creation failed\n";
+        ");"
+        "INSERT OR IGNORE INTO license_state (id) VALUES (1);";
+    if (!db_exec(schema))
         return false;
-    }
 
-    // Migrate an existing v5 DB without deleting existing enrolled clients.
+    // CREATE TABLE IF NOT EXISTS does not update an existing table.  Migrate
+    // databases created by older builds so db_authorize_client can safely use
+    // the revoked column without requiring a manual SQLite command.
     bool has_revoked = false;
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(g_db, "PRAGMA table_info(enrolled_clients);", -1, &st, nullptr) != SQLITE_OK)
+    sqlite3_stmt* columns = nullptr;
+    if (sqlite3_prepare_v2(g_db, "PRAGMA table_info(enrolled_clients);",
+                           -1, &columns, nullptr) != SQLITE_OK) {
+        std::cerr << "[DB] PRAGMA table_info(enrolled_clients) failed: "
+                  << sqlite3_errmsg(g_db) << "\n";
         return false;
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        const unsigned char* col = sqlite3_column_text(st, 1);
-        if (col && std::string(reinterpret_cast<const char*>(col)) == "revoked")
+    }
+    while (sqlite3_step(columns) == SQLITE_ROW) {
+        const unsigned char* name = sqlite3_column_text(columns, 1);
+        if (name && std::strcmp(reinterpret_cast<const char*>(name), "revoked") == 0) {
             has_revoked = true;
+            break;
+        }
     }
-    sqlite3_finalize(st);
-    if (!has_revoked && sqlite3_exec(g_db,
-            "ALTER TABLE enrolled_clients ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;",
-            nullptr, nullptr, nullptr) != SQLITE_OK) {
-        std::cerr << "[-] Could not migrate enrolled_clients.revoked\n";
-        return false;
-    }
+    sqlite3_finalize(columns);
 
-    if (sqlite3_exec(g_db,
-            "INSERT OR IGNORE INTO license_state (id) VALUES (1);",
-            nullptr, nullptr, nullptr) != SQLITE_OK) {
-        std::cerr << "[-] Could not initialize license_state\n";
+    if (!has_revoked &&
+        !db_exec("ALTER TABLE enrolled_clients ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;")) {
+        std::cerr << "[DB] Failed to migrate enrolled_clients.revoked: "
+                  << sqlite3_errmsg(g_db) << "\n";
         return false;
     }
     return true;
+}
+
+// Returns updated hint count for IP after recording one slow-response hint.
+int db_add_latency_hint(const std::string& ip, uint32_t latency_ms) {
+    if (!g_db) return 0;
+    sqlite3_stmt* st = nullptr;
+    int count = 0;
+    if (sqlite3_prepare_v2(g_db,
+            "SELECT hint_count FROM ip_latency_hints WHERE ip=?;", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW)
+            count = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    count += 1;
+    const char* upsert =
+        "INSERT INTO ip_latency_hints(ip, hint_count, last_hint_ts, last_latency_ms) VALUES(?,?,?,?) "
+        "ON CONFLICT(ip) DO UPDATE SET hint_count=excluded.hint_count, "
+        "last_hint_ts=excluded.last_hint_ts, last_latency_ms=excluded.last_latency_ms;";
+    if (sqlite3_prepare_v2(g_db, upsert, -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 2, count);
+        sqlite3_bind_int64(st, 3, static_cast<long long>(time(nullptr)));
+        sqlite3_bind_int(st, 4, static_cast<int>(latency_ms));
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    return count;
+}
+
+int db_get_latency_hints(const std::string& ip) {
+    if (!g_db) return 0;
+    sqlite3_stmt* st = nullptr;
+    int count = 0;
+    if (sqlite3_prepare_v2(g_db,
+            "SELECT hint_count FROM ip_latency_hints WHERE ip=?;", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW)
+            count = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    return count;
+}
+
+// Good sample: decay one hint (floor 0)
+void db_decay_latency_hint(const std::string& ip) {
+    if (!g_db) return;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(g_db,
+            "UPDATE ip_latency_hints SET hint_count = CASE WHEN hint_count>0 THEN hint_count-1 ELSE 0 END "
+            "WHERE ip=?;", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
 }
 
 uint64_t to_be64(uint64_t val) {
@@ -531,6 +561,7 @@ std::vector<uint8_t> read_file(const char* path) {
     if (!f.is_open()) return {};
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
+
 
 static bool is_safe_relative_logical_path(const std::string& value, fs::path& rel) {
     rel = fs::path(value);
@@ -758,8 +789,8 @@ static bool load_product_catalog(
                 // Explicit reservation: the combined variant must not be
                 // published, even if its directory exists or it is requested
                 // through --enable-variant.
-                if (product == "vsl" && variant == "vsl-cu") {
-                    std::cout << "[CATALOG] Skipping reserved variant vsl/vsl-cu\n";
+                if (product == "vvvv" && variant == "vvvv-cu") {
+                    std::cout << "[CATALOG] Skipping reserved variant vvvv/vvvv-cu\n";
                     continue;
                 }
                 if (!enabled_variants.count(variant_enable_key(product, variant)))
@@ -801,7 +832,7 @@ static bool load_product_catalog(
     }
 
     for (const auto& requested_variant : enabled_variants) {
-        if (requested_variant == "vsl:vsl-cu") continue; // reserved, intentionally unavailable
+        if (requested_variant == "vvvv:vvvv-cu") continue; // reserved, intentionally unavailable
         if (!loaded_variant_keys.count(requested_variant)) {
             std::cerr << "[-] Enabled variant has no valid release: "
                       << requested_variant << "\n";
@@ -814,6 +845,12 @@ static bool load_product_catalog(
         return false;
     }
     return true;
+}
+
+std::string basename_str(const std::string& path) {
+    size_t pos = path.find_last_of('/');
+    if (pos == std::string::npos) return path;
+    return path.substr(pos + 1);
 }
 
 // =========================================================================
@@ -983,29 +1020,12 @@ bool verify_token_sig(const std::vector<uint8_t>& pub_der, const std::vector<uin
     return ok;
 }
 
-std::vector<uint8_t> sign_with_server_master(EVP_PKEY* master_priv, const std::vector<uint8_t>& msg) {
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    size_t sig_len = 0;
-    EVP_DigestSignInit(ctx, nullptr, EVP_sha256(), nullptr, master_priv);
-    EVP_DigestSignUpdate(ctx, msg.data(), msg.size());
-    EVP_DigestSignFinal(ctx, nullptr, &sig_len);
-    std::vector<uint8_t> sig(sig_len);
-    EVP_DigestSignFinal(ctx, sig.data(), &sig_len);
-    sig.resize(sig_len);
-    EVP_MD_CTX_free(ctx);
-    return sig;
-}
-
-
-// ---- Multi-client enrollment, DB synchronization and per-connection protocol ----
-static std::string fp_key_of(const StaticFingerprint& fp) {
-    return fp.machine_id + "|" + fp.bios_uuid + "|" + fp.motherboard_serial;
-}
-
 enum class ClientAuthResult { NewClient, ExistingClient, RevokedClient, ClientLimit, DatabaseError };
 
 // One atomic transaction protects the enrollment limit when two clients AUTH
 // at the same time. Revocation belongs to one fingerprint, not the whole server.
+static std::string fp_key_of(const StaticFingerprint& fp);
+
 static ClientAuthResult db_authorize_client(
     const StaticFingerprint& fp,
     const std::string& ip,
@@ -1108,94 +1128,111 @@ static ClientAuthResult db_authorize_client(
     return result;
 }
 
-static bool db_mark_client_revoked(const std::string& fp_key) {
-    std::lock_guard<std::mutex> db_lock(g_db_mtx);
+
+
+std::vector<uint8_t> sign_with_server_master(EVP_PKEY* master_priv, const std::vector<uint8_t>& msg) {
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    size_t sig_len = 0;
+    EVP_DigestSignInit(ctx, nullptr, EVP_sha256(), nullptr, master_priv);
+    EVP_DigestSignUpdate(ctx, msg.data(), msg.size());
+    EVP_DigestSignFinal(ctx, nullptr, &sig_len);
+    std::vector<uint8_t> sig(sig_len);
+    EVP_DigestSignFinal(ctx, sig.data(), &sig_len);
+    sig.resize(sig_len);
+    EVP_MD_CTX_free(ctx);
+    return sig;
+}
+
+
+// ---- Multi-client helpers ----
+static std::string fp_key_of(const StaticFingerprint& fp) {
+    return fp.machine_id + "|" + fp.bios_uuid + "|" + fp.motherboard_serial;
+}
+
+static int db_enrolled_client_count() {
+    if (!g_db) return 0;
+    sqlite3_stmt* st = nullptr;
+    int n = 0;
+    if (sqlite3_prepare_v2(g_db, "SELECT COUNT(*) FROM enrolled_clients;", -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    return n;
+}
+
+static bool db_client_is_enrolled(const std::string& fp_key) {
     if (!g_db || fp_key.empty()) return false;
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(g_db,
-            "UPDATE enrolled_clients SET revoked=1 WHERE fp_key=?;", -1, &st, nullptr) != SQLITE_OK)
-        return false;
-    sqlite3_bind_text(st, 1, fp_key.c_str(), -1, SQLITE_TRANSIENT);
-    bool ok = sqlite3_step(st) == SQLITE_DONE;
-    sqlite3_finalize(st);
+    bool ok = false;
+    if (sqlite3_prepare_v2(g_db, "SELECT 1 FROM enrolled_clients WHERE fp_key=?;", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, fp_key.c_str(), -1, SQLITE_TRANSIENT);
+        ok = (sqlite3_step(st) == SQLITE_ROW);
+        sqlite3_finalize(st);
+    }
     return ok;
 }
 
-static bool db_client_is_revoked(const std::string& fp_key) {
-    std::lock_guard<std::mutex> db_lock(g_db_mtx);
-    if (!g_db || fp_key.empty()) return true;
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(g_db,
-            "SELECT revoked FROM enrolled_clients WHERE fp_key=?;", -1, &st, nullptr) != SQLITE_OK)
-        return true;
-    sqlite3_bind_text(st, 1, fp_key.c_str(), -1, SQLITE_TRANSIENT);
-    const int rc = sqlite3_step(st);
-    const bool revoked = (rc != SQLITE_ROW) || (sqlite3_column_int(st, 0) != 0);
-    sqlite3_finalize(st);
-    return revoked;
-}
-
-int db_add_latency_hint(const std::string& ip, uint32_t latency_ms) {
-    std::lock_guard<std::mutex> db_lock(g_db_mtx);
-    if (!g_db) return 0;
-    sqlite3_stmt* st = nullptr;
-    int count = 0;
-    if (sqlite3_prepare_v2(g_db,
-            "SELECT hint_count FROM ip_latency_hints WHERE ip=?;", -1, &st, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(st) == SQLITE_ROW) count = sqlite3_column_int(st, 0);
-        sqlite3_finalize(st);
-    }
-    ++count;
-    const char* upsert =
-        "INSERT INTO ip_latency_hints(ip,hint_count,last_hint_ts,last_latency_ms) VALUES(?,?,?,?) "
-        "ON CONFLICT(ip) DO UPDATE SET hint_count=excluded.hint_count, "
-        "last_hint_ts=excluded.last_hint_ts,last_latency_ms=excluded.last_latency_ms;";
-    if (sqlite3_prepare_v2(g_db, upsert, -1, &st, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(st, 2, count);
-        sqlite3_bind_int64(st, 3, static_cast<long long>(time(nullptr)));
-        sqlite3_bind_int(st, 4, static_cast<int>(latency_ms));
-        sqlite3_step(st);
-        sqlite3_finalize(st);
-    }
-    return count;
-}
-
-void db_decay_latency_hint(const std::string& ip) {
-    std::lock_guard<std::mutex> db_lock(g_db_mtx);
+static void db_upsert_enrolled_client(const StaticFingerprint& fp, const std::string& ip) {
     if (!g_db) return;
+    std::string key = fp_key_of(fp);
+    int64_t now = (int64_t)time(nullptr);
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(g_db,
-            "UPDATE ip_latency_hints SET hint_count=hint_count-1 WHERE ip=? AND hint_count>0;",
-            -1, &st, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
+    const char* sql =
+        "INSERT INTO enrolled_clients(fp_key, machine_id, mb_serial, bios_uuid, last_ip, request_count, last_seen_ts) "
+        "VALUES(?,?,?,?,?,1,?) "
+        "ON CONFLICT(fp_key) DO UPDATE SET "
+        " last_ip=excluded.last_ip, "
+        " request_count=enrolled_clients.request_count+1, "
+        " last_seen_ts=excluded.last_seen_ts;";
+    if (sqlite3_prepare_v2(g_db, sql, -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, fp.machine_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, fp.motherboard_serial.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 4, fp.bios_uuid.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 5, ip.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 6, now);
         sqlite3_step(st);
         sqlite3_finalize(st);
     }
 }
 
 static void db_touch_ip_request(const std::string& ip, bool auth_ok, bool auth_deny) {
-    std::lock_guard<std::mutex> db_lock(g_db_mtx);
     if (!g_db || ip.empty()) return;
-    const int ok = auth_ok ? 1 : 0;
-    const int den = auth_deny ? 1 : 0;
-    const long long now = static_cast<long long>(time(nullptr));
-    const char* sql =
-        "INSERT INTO ip_request_stats(ip,request_count,auth_ok_count,auth_deny_count,last_seen_ts) "
-        "VALUES(?,1,?,?,?) ON CONFLICT(ip) DO UPDATE SET "
-        "request_count=ip_request_stats.request_count+1, "
-        "auth_ok_count=ip_request_stats.auth_ok_count+excluded.auth_ok_count, "
-        "auth_deny_count=ip_request_stats.auth_deny_count+excluded.auth_deny_count, "
-        "last_seen_ts=excluded.last_seen_ts;";
+    int64_t now = (int64_t)time(nullptr);
     sqlite3_stmt* st = nullptr;
+    const char* sql =
+        "INSERT INTO ip_request_stats(ip, request_count, auth_ok_count, auth_deny_count, last_seen_ts) "
+        "VALUES(?,1,?,?,?) "
+        "ON CONFLICT(ip) DO UPDATE SET "
+        " request_count=ip_request_stats.request_count+1, "
+        " auth_ok_count=ip_request_stats.auth_ok_count+?, "
+        " auth_deny_count=ip_request_stats.auth_deny_count+?, "
+        " last_seen_ts=excluded.last_seen_ts;";
+    int ok = auth_ok ? 1 : 0;
+    int den = auth_deny ? 1 : 0;
     if (sqlite3_prepare_v2(g_db, sql, -1, &st, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(st, 2, ok);
         sqlite3_bind_int(st, 3, den);
         sqlite3_bind_int64(st, 4, now);
+        sqlite3_bind_int(st, 5, ok);
+        sqlite3_bind_int(st, 6, den);
         sqlite3_step(st);
         sqlite3_finalize(st);
+    }
+    // Log counters
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(g_db,
+            "SELECT request_count, auth_ok_count, auth_deny_count FROM ip_request_stats WHERE ip=?;",
+            -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            std::cout << "[IP-STATS] " << ip
+                      << " requests=" << sqlite3_column_int(q, 0)
+                      << " ok=" << sqlite3_column_int(q, 1)
+                      << " deny=" << sqlite3_column_int(q, 2) << "\n";
+        }
+        sqlite3_finalize(q);
     }
 }
 
@@ -1203,6 +1240,9 @@ static bool global_license_revoked() {
     std::lock_guard<std::mutex> lock(g_mtx);
     return g_lic.revoked;
 }
+bool authenticated = false;
+std::shared_ptr<const ProductPackage> selected_release;
+
 
 void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_master_priv) {
     // All mutable protocol state below belongs to this TCP connection only.
@@ -1210,20 +1250,10 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
     bool authenticated = false;
     bool session_key_ready = false;
     std::shared_ptr<const ProductPackage> selected_release;
-    std::vector<uint8_t> session_client_pub;
     uint8_t session_aead_key[32] = {};
-    int64_t last_ratchet_resp_ms = 0;
     SessionRecord pending_session{};
     std::unordered_set<std::string> consumed_challenges_hex;
-    uint64_t expected_seq = 0;
-    uint8_t expected_ratchet_challenge[32] = {};
     std::string client_fp_key;
-    bool profile_received = false;
-    bool profile_key_exchange = true;
-    bool profile_auth = true;
-    bool profile_is_so = true;
-    bool profile_memfd = true;
-    bool profile_deps_on_client = false;
 
     auto release_active_slot = [&]() {
         if (!owns_active_slot) return;
@@ -1243,180 +1273,11 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
         return true;
     };
 
-    // Produce the same signed grant frame for authenticated and explicitly
-    // authorized lab-only unauthenticated execution profiles.
-    auto send_product_grant = [&](const uint8_t grant_dyn_hash[32],
-                                  const uint8_t grant_sid[16],
-                                  const uint8_t grant_chal[32],
-                                  const std::vector<uint8_t>& client_pub_der) -> bool {
-        const uint8_t response = MSG_AUTH_EXEC_RESP;
-        uint8_t grant_ratchet_chal[32] = {};
-        const uint64_t grant_seq_host = profile_auth ? expected_seq : 0;
-        if (profile_auth)
-            std::memcpy(grant_ratchet_chal, expected_ratchet_challenge, sizeof(grant_ratchet_chal));
-        const uint64_t net_seq = to_be64(grant_seq_host);
-        uint8_t server_eph_pub[32] = {};
-        uint8_t key_wrap_iv[12] = {}, key_wrap_tag[16] = {};
-        uint8_t aes_iv[12] = {}, aes_tag[16] = {};
-        uint8_t aes_key[32] = {};
-        std::vector<uint8_t> wrapped_aes_key;
-        std::vector<uint8_t> enc_product;
-
-        if (profile_is_so) {
-            const std::vector<uint8_t>& raw_product = selected_release->main_binary;
-            if (raw_product.empty() || RAND_bytes(aes_key, sizeof(aes_key)) != 1 ||
-                RAND_bytes(aes_iv, sizeof(aes_iv)) != 1) {
-                OPENSSL_cleanse(aes_key, sizeof(aes_key));
-                return false;
-            }
-            EVP_CIPHER_CTX* gcm_ctx = EVP_CIPHER_CTX_new();
-            if (!gcm_ctx) {
-                OPENSSL_cleanse(aes_key, sizeof(aes_key));
-                return false;
-            }
-            enc_product.resize(raw_product.size() + 16);
-            int l1 = 0, l2 = 0;
-            const bool enc_ok =
-                EVP_EncryptInit_ex(gcm_ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
-                EVP_CIPHER_CTX_ctrl(gcm_ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
-                EVP_EncryptInit_ex(gcm_ctx, nullptr, nullptr, aes_key, aes_iv) == 1 &&
-                EVP_EncryptUpdate(gcm_ctx, enc_product.data(), &l1, raw_product.data(),
-                                  static_cast<int>(raw_product.size())) == 1 &&
-                EVP_EncryptFinal_ex(gcm_ctx, enc_product.data() + l1, &l2) == 1 &&
-                EVP_CIPHER_CTX_ctrl(gcm_ctx, EVP_CTRL_GCM_GET_TAG, 16, aes_tag) == 1;
-            EVP_CIPHER_CTX_free(gcm_ctx);
-            if (!enc_ok) {
-                OPENSSL_cleanse(aes_key, sizeof(aes_key));
-                return false;
-            }
-            enc_product.resize(static_cast<size_t>(l1 + l2));
-
-            std::vector<uint8_t> aes_key_vec(aes_key, aes_key + sizeof(aes_key));
-            bool key_wrapped = false;
-            if (profile_auth && !client_pub_der.empty())
-                key_wrapped = rsa_oaep_encrypt_spki(client_pub_der, aes_key, sizeof(aes_key), wrapped_aes_key);
-            if (!key_wrapped && session_key_ready)
-                key_wrapped = aead_encrypt(session_aead_key, aes_key_vec,
-                                           key_wrap_iv, key_wrap_tag, wrapped_aes_key);
-            if (!key_wrapped && !profile_auth && !session_key_ready) {
-                // Intentionally insecure test case: no client AUTH and no ECDH.
-                wrapped_aes_key.assign(aes_key, aes_key + sizeof(aes_key));
-                key_wrapped = true;
-                std::cerr << "[BENCH SECURITY WARNING] Product AES key sent in plaintext to "
-                          << client_ip << "\n";
-            }
-            OPENSSL_cleanse(aes_key, sizeof(aes_key));
-            OPENSSL_cleanse(aes_key_vec.data(), aes_key_vec.size());
-            if (!key_wrapped) return false;
-        }
-
-        // package_hash commits to the wrapped key, product IV, ciphertext and GCM tag.
-        uint8_t package_hash[32] = {};
-        EVP_MD_CTX* pctx = EVP_MD_CTX_new();
-        unsigned int package_hash_len = 0;
-        const bool hash_ok = pctx &&
-            EVP_DigestInit_ex(pctx, EVP_sha256(), nullptr) == 1 &&
-            (wrapped_aes_key.empty() ||
-             EVP_DigestUpdate(pctx, wrapped_aes_key.data(), wrapped_aes_key.size()) == 1) &&
-            EVP_DigestUpdate(pctx, aes_iv, sizeof(aes_iv)) == 1 &&
-            (enc_product.empty() ||
-             EVP_DigestUpdate(pctx, enc_product.data(), enc_product.size()) == 1) &&
-            EVP_DigestUpdate(pctx, aes_tag, sizeof(aes_tag)) == 1 &&
-            EVP_DigestFinal_ex(pctx, package_hash, &package_hash_len) == 1 &&
-            package_hash_len == sizeof(package_hash);
-        if (pctx) EVP_MD_CTX_free(pctx);
-        if (!hash_ok) return false;
-
-        std::vector<uint8_t> srv_sign_blob;
-        // package_hash already covers wrapped_aes_key || aes_iv || ciphertext || aes_tag.
-        // Keep the RSA signature input constant-sized instead of hashing/copying
-        // the complete encrypted product for a second time.
-        srv_sign_blob.reserve(16 + 32 + 32 + 32 + sizeof(net_seq) + 32 + 32 + 12 + 16 +
-                              sizeof(uint32_t) + wrapped_aes_key.size() + 12 + 16);
-        srv_sign_blob.insert(srv_sign_blob.end(), grant_sid, grant_sid + 16);
-        srv_sign_blob.insert(srv_sign_blob.end(), grant_chal, grant_chal + 32);
-        srv_sign_blob.insert(srv_sign_blob.end(), grant_dyn_hash, grant_dyn_hash + 32);
-        srv_sign_blob.insert(srv_sign_blob.end(), package_hash, package_hash + 32);
-        srv_sign_blob.insert(srv_sign_blob.end(), reinterpret_cast<const uint8_t*>(&net_seq),
-                            reinterpret_cast<const uint8_t*>(&net_seq) + sizeof(net_seq));
-        srv_sign_blob.insert(srv_sign_blob.end(), grant_ratchet_chal, grant_ratchet_chal + 32);
-        srv_sign_blob.insert(srv_sign_blob.end(), server_eph_pub, server_eph_pub + 32);
-        srv_sign_blob.insert(srv_sign_blob.end(), key_wrap_iv, key_wrap_iv + 12);
-        srv_sign_blob.insert(srv_sign_blob.end(), key_wrap_tag, key_wrap_tag + 16);
-        const uint32_t be_wrap = htonl(static_cast<uint32_t>(wrapped_aes_key.size()));
-        srv_sign_blob.insert(srv_sign_blob.end(), reinterpret_cast<const uint8_t*>(&be_wrap),
-                            reinterpret_cast<const uint8_t*>(&be_wrap) + sizeof(be_wrap));
-        srv_sign_blob.insert(srv_sign_blob.end(), wrapped_aes_key.begin(), wrapped_aes_key.end());
-        srv_sign_blob.insert(srv_sign_blob.end(), aes_iv, aes_iv + 12);
-        srv_sign_blob.insert(srv_sign_blob.end(), aes_tag, aes_tag + 16);
-        // No ciphertext append here: package_hash, already signed above,
-        // cryptographically commits to every ciphertext byte.
-        const auto srv_sig = sign_with_server_master(server_master_priv, srv_sign_blob);
-        if (srv_sig.empty() || srv_sig.size() > 1024) return false;
-
-        const uint8_t status = 0;
-        const uint16_t net_srv_sig_len = htons(static_cast<uint16_t>(srv_sig.size()));
-        const uint32_t net_bin_len = htonl(static_cast<uint32_t>(enc_product.size()));
-        const uint32_t net_wrap_len = htonl(static_cast<uint32_t>(wrapped_aes_key.size()));
-        const bool sent = send_all(cli_fd, &response, 1) && send_all(cli_fd, &status, 1) &&
-            send_all(cli_fd, grant_dyn_hash, 32) && send_all(cli_fd, &net_seq, sizeof(net_seq)) &&
-            send_all(cli_fd, grant_ratchet_chal, 32) && send_all(cli_fd, server_eph_pub, 32) &&
-            send_all(cli_fd, key_wrap_iv, 12) && send_all(cli_fd, key_wrap_tag, 16) &&
-            send_all(cli_fd, &net_wrap_len, sizeof(net_wrap_len)) &&
-            send_all(cli_fd, wrapped_aes_key.data(), wrapped_aes_key.size()) &&
-            send_all(cli_fd, aes_iv, 12) && send_all(cli_fd, aes_tag, 16) &&
-            send_all(cli_fd, &net_srv_sig_len, sizeof(net_srv_sig_len)) &&
-            send_all(cli_fd, srv_sig.data(), srv_sig.size()) &&
-            send_all(cli_fd, &net_bin_len, sizeof(net_bin_len)) &&
-            send_all(cli_fd, enc_product.data(), enc_product.size());
-        if (sent) last_ratchet_resp_ms = steady_ms_now();
-        return sent;
-    };
-
     while (true) {
         uint8_t msg_type = 0;
         if (!recv_all(cli_fd, &msg_type, 1)) break;
 
-        if (msg_type == MSG_BENCH_MODE_REQ) {
-            uint8_t version = 0, flags = 0;
-            const uint8_t response = MSG_BENCH_MODE_RESP;
-            uint8_t status = 0;
-            if (profile_received || session_key_ready || selected_release ||
-                !recv_all(cli_fd, &version, 1) || !recv_all(cli_fd, &flags, 1) ||
-                version != 1 || (flags & 0xE0) != 0) {
-                status = 1;
-            } else {
-                const bool changed = flags != BENCH_F_DEFAULT;
-                if (changed && (!g_allow_benchmark_modes || g_lic.allowed_ip.empty() ||
-                                g_lic.allowed_ip != client_ip)) status = 2;
-                profile_key_exchange = (flags & BENCH_F_KEY_EXCHANGE) != 0;
-                profile_auth = (flags & BENCH_F_AUTH) != 0;
-                profile_is_so = (flags & BENCH_F_IS_SO) != 0;
-                profile_memfd = (flags & BENCH_F_MEMFD) != 0;
-                profile_deps_on_client = (flags & BENCH_F_DEPS_LOCAL) != 0;
-                if (!profile_is_so && !profile_deps_on_client) status = 3;
-                if (status == 0) {
-                    profile_received = true;
-                    if (!profile_auth) {
-                        timeval long_tv{86400, 0};
-                        (void)setsockopt(cli_fd, SOL_SOCKET, SO_RCVTIMEO, &long_tv, sizeof(long_tv));
-                    }
-                    std::cout << "[BENCH PROFILE] client=" << client_ip
-                              << " key_exchange=" << profile_key_exchange
-                              << " auth=" << profile_auth
-                              << " is_so=" << profile_is_so
-                              << " memfd=" << profile_memfd
-                              << " deps_on_client=" << profile_deps_on_client << "\n";
-                    if (changed)
-                        std::cerr << "[BENCH SECURITY WARNING] Non-production profile accepted for "
-                                  << client_ip << "\n";
-                }
-            }
-            if (!send_all(cli_fd, &response, 1) || !send_all(cli_fd, &status, 1)) break;
-            if (status != 0) break;
-        }
-        else if (msg_type == MSG_KEY_EXCH_REQ) {
-            if ((profile_received && !profile_key_exchange) || session_key_ready) break;
+        if (msg_type == MSG_KEY_EXCH_REQ) {
             uint8_t client_eph[32] = {};
             uint8_t server_eph[32] = {};
             EVP_PKEY* srv_priv = nullptr;
@@ -1442,7 +1303,7 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
         else if (msg_type == MSG_PROD_SLCT_REQ) {
             // Exact client wire format: type, u16 product_len, product,
             // u16 variant_len, variant, u16 version_len, version.
-            if (((profile_received ? profile_key_exchange : true) && !session_key_ready) || selected_release) {
+            if (!session_key_ready || selected_release) {
                 const uint8_t response = MSG_PROD_SLCT_RESP;
                 const uint8_t status = 2;
                 send_all(cli_fd, &response, 1);
@@ -1487,7 +1348,6 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
                       << " for [" << client_ip << "]\n";
         }
         else if (msg_type == MSG_CHALLENGE_REQ) {
-            if (profile_received && !profile_auth) break;
             const uint8_t response = MSG_CHALLENGE_RESP;
             uint8_t status = 0;
             if (!selected_release) status = 12;
@@ -1514,9 +1374,7 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
         }
         else if (msg_type == MSG_AUTH_EXEC_REQ) {
             const uint8_t response = MSG_AUTH_EXEC_RESP;
-            if (!selected_release ||
-                ((profile_received ? profile_key_exchange : true) && !session_key_ready) ||
-                (profile_received && !profile_auth) || authenticated) {
+            if (!selected_release || !session_key_ready || authenticated) {
                 const uint8_t status = 12;
                 send_all(cli_fd, &response, 1);
                 send_all(cli_fd, &status, 1);
@@ -1575,19 +1433,12 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
             }
 
             std::vector<uint8_t> plain_fp_packet;
-            if (session_key_ready) {
-                if (!aead_decrypt(session_aead_key, fp_iv, fp_tag, enc_fp_packet, plain_fp_packet)) {
-                    const uint8_t status = 6;
-                    send_all(cli_fd, &response, 1); send_all(cli_fd, &status, 1); break;
-                }
-            } else {
-                // Benchmark profile without ECDH: fingerprint contents are cleartext,
-                // but the existing ephemeral RSA signature is still verified below.
-                plain_fp_packet = std::move(enc_fp_packet);
-            }
-            if (plain_fp_packet.size() <= 32) {
+            if (!aead_decrypt(session_aead_key, fp_iv, fp_tag, enc_fp_packet, plain_fp_packet) ||
+                plain_fp_packet.size() <= 32) {
                 const uint8_t status = 6;
-                send_all(cli_fd, &response, 1); send_all(cli_fd, &status, 1); break;
+                send_all(cli_fd, &response, 1);
+                send_all(cli_fd, &status, 1);
+                break;
             }
             const size_t static_len = plain_fp_packet.size() - 32;
             const std::string static_fp_str(
@@ -1687,7 +1538,6 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
             }
 
             authenticated = true;
-            session_client_pub = token_pub_der; // ephemeral AUTH/heartbeat signing key for this connection
             {
                 // Preserve the legacy license_state audit snapshot without using
                 // it as the source of per-connection session state. Keep the
@@ -1698,56 +1548,118 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
                 g_lic.activation_code_used = true;
                 g_lic.registered_static_fp = parsed_static_fp;
                 // Do NOT store token_pub_der globally: it is ephemeral and scoped
-                // to this connection; heartbeats use session_client_pub above.
+                // to this connection.
                 if (!save_license_state_locked())
                     std::cerr << "[!] Warning: could not update legacy license_state snapshot\n";
             }
             db_touch_ip_request(client_ip, true, false);
-            expected_seq = 1;
-            if (RAND_bytes(expected_ratchet_challenge, sizeof(expected_ratchet_challenge)) != 1) {
-                const uint8_t status = 13;
-                send_all(cli_fd, &response, 1);
-                send_all(cli_fd, &status, 1);
-                break;
-            }
-            const uint64_t next_seq = expected_seq;
-            uint8_t next_ratchet_chal[32];
-            memcpy(next_ratchet_chal, expected_ratchet_challenge, 32);
-
             std::cout << "[+] AUTH accepted for [" << client_ip << "] fp="
                       << client_fp_key.substr(0, std::min<size_t>(48, client_fp_key.size()))
                       << " release=" << selected_release->product_name << "/"
                       << selected_release->variant << "/" << selected_release->version
                       << " main-bytes=" << selected_release->main_binary.size() << "\n";
 
-            if (!send_product_grant(dynamic_data_hash, recv_sid, recv_chal, token_pub_der)) break;
-        }
-        else if (msg_type == MSG_BENCH_EXEC_REQ) {
-            if (!g_allow_benchmark_modes || !profile_received || profile_auth ||
-                !selected_release || authenticated ||
-                (profile_key_exchange && !session_key_ready)) {
-                const uint8_t response = MSG_AUTH_EXEC_RESP;
-                const uint8_t status = 12;
-                send_all(cli_fd, &response, 1); send_all(cli_fd, &status, 1);
+            const std::vector<uint8_t>& raw_product = selected_release->main_binary;
+            uint8_t aes_key[32] = {}, aes_iv[12] = {}, aes_tag[16] = {};
+            if (RAND_bytes(aes_key, sizeof(aes_key)) != 1 || RAND_bytes(aes_iv, sizeof(aes_iv)) != 1) {
+                OPENSSL_cleanse(aes_key, sizeof(aes_key));
                 break;
             }
-            if (!reserve_active_slot()) {
-                const uint8_t response = MSG_AUTH_EXEC_RESP;
-                const uint8_t status = global_license_revoked() ? 4 : 3;
-                send_all(cli_fd, &response, 1); send_all(cli_fd, &status, 1);
+
+            EVP_CIPHER_CTX* gcm_ctx = EVP_CIPHER_CTX_new();
+            if (!gcm_ctx) {
+                OPENSSL_cleanse(aes_key, sizeof(aes_key));
                 break;
             }
-            authenticated = true; // Benchmark execution slot only; not a licensed AUTH.
-            expected_seq = 0;
-            std::memset(expected_ratchet_challenge, 0, sizeof(expected_ratchet_challenge));
-            const uint8_t zero_hash[32] = {};
-            const uint8_t zero_sid[16] = {};
-            const uint8_t zero_chal[32] = {};
-            const std::vector<uint8_t> no_client_pub;
-            std::cout << "[BENCH] Unauthenticated execution grant to [" << client_ip << "] for "
-                      << selected_release->product_name << "/" << selected_release->variant << "/"
-                      << selected_release->version << "\n";
-            if (!send_product_grant(zero_hash, zero_sid, zero_chal, no_client_pub)) break;
+            std::vector<uint8_t> enc_product(raw_product.size() + 16);
+            int l1 = 0, l2 = 0;
+            bool enc_ok = EVP_EncryptInit_ex(gcm_ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+                EVP_CIPHER_CTX_ctrl(gcm_ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
+                EVP_EncryptInit_ex(gcm_ctx, nullptr, nullptr, aes_key, aes_iv) == 1 &&
+                EVP_EncryptUpdate(gcm_ctx, enc_product.data(), &l1, raw_product.data(), static_cast<int>(raw_product.size())) == 1 &&
+                EVP_EncryptFinal_ex(gcm_ctx, enc_product.data() + l1, &l2) == 1 &&
+                EVP_CIPHER_CTX_ctrl(gcm_ctx, EVP_CTRL_GCM_GET_TAG, 16, aes_tag) == 1;
+            EVP_CIPHER_CTX_free(gcm_ctx);
+            if (!enc_ok) {
+                OPENSSL_cleanse(aes_key, sizeof(aes_key));
+                break;
+            }
+            enc_product.resize(static_cast<size_t>(l1 + l2));
+
+            uint8_t key_wrap_iv[12] = {}, key_wrap_tag[16] = {};
+            std::vector<uint8_t> aes_key_vec(aes_key, aes_key + 32);
+            std::vector<uint8_t> wrapped_aes_key;
+            bool used_rsa_wrap = rsa_oaep_encrypt_spki(token_pub_der, aes_key, 32, wrapped_aes_key);
+            if (!used_rsa_wrap && g_use_rsa_unwrap && g_product_unwrap_pub) {
+                used_rsa_wrap = rsa_pkcs1_encrypt(g_product_unwrap_pub, aes_key, 32, wrapped_aes_key);
+            }
+            if (!used_rsa_wrap && !aead_encrypt(session_aead_key, aes_key_vec,
+                                                 key_wrap_iv, key_wrap_tag, wrapped_aes_key)) {
+                OPENSSL_cleanse(aes_key, sizeof(aes_key));
+                OPENSSL_cleanse(aes_key_vec.data(), aes_key_vec.size());
+                break;
+            }
+            OPENSSL_cleanse(aes_key, sizeof(aes_key));
+            OPENSSL_cleanse(aes_key_vec.data(), aes_key_vec.size());
+
+            uint8_t package_hash[32] = {};
+            EVP_MD_CTX* pctx = EVP_MD_CTX_new();
+            unsigned int package_hash_len = 0;
+            const bool hash_ok = pctx &&
+                EVP_DigestInit_ex(pctx, EVP_sha256(), nullptr) == 1 &&
+                EVP_DigestUpdate(pctx, wrapped_aes_key.data(), wrapped_aes_key.size()) == 1 &&
+                EVP_DigestUpdate(pctx, aes_iv, 12) == 1 &&
+                EVP_DigestUpdate(pctx, enc_product.data(), enc_product.size()) == 1 &&
+                EVP_DigestUpdate(pctx, aes_tag, 16) == 1 &&
+                EVP_DigestFinal_ex(pctx, package_hash, &package_hash_len) == 1 && package_hash_len == 32;
+            if (pctx) EVP_MD_CTX_free(pctx);
+            if (!hash_ok) break;
+
+            std::vector<uint8_t> srv_sign_blob;
+            srv_sign_blob.insert(srv_sign_blob.end(), recv_sid, recv_sid + 16);
+            srv_sign_blob.insert(srv_sign_blob.end(), recv_chal, recv_chal + 32);
+            srv_sign_blob.insert(srv_sign_blob.end(), dynamic_data_hash, dynamic_data_hash + 32);
+            srv_sign_blob.insert(srv_sign_blob.end(), package_hash, package_hash + 32);
+            const uint8_t server_eph_pub[32] = {};
+            srv_sign_blob.insert(srv_sign_blob.end(), server_eph_pub, server_eph_pub + 32);
+            srv_sign_blob.insert(srv_sign_blob.end(), key_wrap_iv, key_wrap_iv + 12);
+            srv_sign_blob.insert(srv_sign_blob.end(), key_wrap_tag, key_wrap_tag + 16);
+            const uint32_t be_wrap = htonl(static_cast<uint32_t>(wrapped_aes_key.size()));
+            srv_sign_blob.insert(srv_sign_blob.end(), reinterpret_cast<const uint8_t*>(&be_wrap), reinterpret_cast<const uint8_t*>(&be_wrap) + 4);
+            srv_sign_blob.insert(srv_sign_blob.end(), wrapped_aes_key.begin(), wrapped_aes_key.end());
+            srv_sign_blob.insert(srv_sign_blob.end(), aes_iv, aes_iv + 12);
+            srv_sign_blob.insert(srv_sign_blob.end(), aes_tag, aes_tag + 16);
+            srv_sign_blob.insert(srv_sign_blob.end(), enc_product.begin(), enc_product.end());
+            const auto srv_sig = sign_with_server_master(server_master_priv, srv_sign_blob);
+            if (srv_sig.empty()) break;
+
+            const uint8_t status = 0;
+            const uint16_t net_srv_sig_len = htons(static_cast<uint16_t>(srv_sig.size()));
+            const uint32_t net_bin_len = htonl(static_cast<uint32_t>(enc_product.size()));
+            const uint32_t net_wrap_len = htonl(static_cast<uint32_t>(wrapped_aes_key.size()));
+            bool sent = send_all(cli_fd, &response, 1) && send_all(cli_fd, &status, 1) &&
+                send_all(cli_fd, dynamic_data_hash, 32) &&
+                send_all(cli_fd, server_eph_pub, 32) &&
+                send_all(cli_fd, key_wrap_iv, 12) && send_all(cli_fd, key_wrap_tag, 16) &&
+                send_all(cli_fd, &net_wrap_len, 4) && send_all(cli_fd, wrapped_aes_key.data(), wrapped_aes_key.size()) &&
+                send_all(cli_fd, aes_iv, 12) && send_all(cli_fd, aes_tag, 16) &&
+                send_all(cli_fd, &net_srv_sig_len, 2) && send_all(cli_fd, srv_sig.data(), srv_sig.size()) &&
+                send_all(cli_fd, &net_bin_len, 4) && send_all(cli_fd, enc_product.data(), enc_product.size());
+            if (!sent) break;
+
+            // Heartbeats no longer exist, so an authenticated connection is legitimately
+            // idle while the product runs. Drop the 30s receive timeout inherited from
+            // accept() so the session (and its active slot) lives until the client
+            // disconnects, and use TCP keepalive so a vanished client is still reaped.
+            {
+                timeval no_timeout{0, 0};
+                setsockopt(cli_fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+                int ka = 1, idle = 60, intvl = 15, cnt = 4;
+                setsockopt(cli_fd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
+                setsockopt(cli_fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+                setsockopt(cli_fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+                setsockopt(cli_fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+            }
         }
         else if (msg_type == MSG_DEP_REQ) {
             if (!authenticated || !owns_active_slot || !selected_release) {
@@ -1761,7 +1673,8 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
             uint16_t net_count = 0;
             if (!recv_all(cli_fd, &net_count, 2)) break;
             const uint16_t count = ntohs(net_count);
-            if (count > 64) break;
+            std::cout << "[DEP-DIAG] request from [" << client_ip << "] for " << count << " file(s)\n";
+            if (count > 64) { std::cerr << "[DEP-DIAG] count > 64, dropping\n"; break; }
 
             struct FileItem { std::string name; std::vector<uint8_t> data; };
             std::vector<FileItem> requested_files;
@@ -1771,9 +1684,10 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
                 uint16_t net_nlen = 0;
                 if (!recv_all(cli_fd, &net_nlen, 2)) { all_found = false; break; }
                 const uint16_t nlen = ntohs(net_nlen);
-                if (nlen == 0 || nlen > 256) { all_found = false; break; }
+                if (nlen == 0 || nlen > 256) { std::cerr << "[DEP-DIAG] bad name length " << nlen << "\n"; all_found = false; break; }
                 std::string logical_name(nlen, '\0');
                 if (!recv_all(cli_fd, logical_name.data(), nlen)) { all_found = false; break; }
+                std::cout << "[DEP-DIAG]   wants '" << logical_name << "'\n";
                 const auto it = selected_release->files.find(logical_name);
                 if (it == selected_release->files.end()) {
                     all_found = false;
@@ -1800,15 +1714,9 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
                 for (auto& item : requested_files) {
                     PreparedFile p;
                     p.name = item.name;
-                    if (session_key_ready) {
-                        if (!aead_encrypt(session_aead_key, item.data, p.iv, p.tag, p.enc)) {
-                            all_found = false;
-                            break;
-                        }
-                    } else {
-                        // Benchmark profile without ECDH: server signature/hash remain,
-                        // but dependency payload confidentiality is intentionally absent.
-                        p.enc = item.data;
+                    if (!aead_encrypt(session_aead_key, item.data, p.iv, p.tag, p.enc)) {
+                        all_found = false;
+                        break;
                     }
                     EVP_MD_CTX* md = EVP_MD_CTX_new();
                     unsigned int hlen = 0;
@@ -1826,6 +1734,8 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
                 }
             }
 
+            std::cout << "[DEP-DIAG] prepared " << prepared.size() << "/" << count
+                      << " file(s), all_found=" << all_found << "\n";
             const uint8_t response = MSG_DEP_RESP;
             const uint8_t status = all_found ? 0 : 1;
             const uint16_t net_out_count = htons(static_cast<uint16_t>(all_found ? prepared.size() : 0));
@@ -1842,6 +1752,8 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
                     !send_all(cli_fd, &net_elen, 4) || !send_all(cli_fd, p.enc.data(), p.enc.size()) ||
                     !send_all(cli_fd, p.hash, 32) || !send_all(cli_fd, &net_sig_len, 2) ||
                     !send_all(cli_fd, p.signature.data(), p.signature.size())) {
+                    std::cerr << "[DEP-DIAG] send failed for '" << p.name << "' (" << p.enc.size()
+                              << " bytes): errno=" << errno << " " << strerror(errno) << "\n";
                     all_found = false;
                     break;
                 }
@@ -1849,122 +1761,6 @@ void handle_connection(int cli_fd, std::string client_ip, EVP_PKEY* server_maste
                           << " encrypted bytes) to [" << client_ip << "]\n";
             }
             if (!all_found) break;
-        }
-        else if (msg_type == MSG_RATCHET_REQ) {
-            if (!authenticated || !owns_active_slot) {
-                const uint8_t response = MSG_RATCHET_RESP;
-                const uint8_t status = 4;
-                send_all(cli_fd, &response, 1);
-                send_all(cli_fd, &status, 1);
-                break;
-            }
-            uint64_t net_seq = 0;
-            uint8_t recv_chal[32]{};
-            uint16_t net_sig_len = 0;
-            uint8_t request_header[42]{}; // sequence(8) + challenge(32) + signature length(2)
-            if (!recv_all(cli_fd, request_header, sizeof(request_header))) break;
-            std::memcpy(&net_seq, request_header, sizeof(net_seq));
-            std::memcpy(recv_chal, request_header + 8, sizeof(recv_chal));
-            std::memcpy(&net_sig_len, request_header + 40, sizeof(net_sig_len));
-            const uint16_t sig_len = ntohs(net_sig_len);
-            if (sig_len < 8 || sig_len > 1024) break;
-            std::vector<uint8_t> token_hb_sig(sig_len);
-            if (!recv_all(cli_fd, token_hb_sig.data(), sig_len)) break;
-
-            const uint64_t seq = from_be64(net_seq);
-            const uint8_t response = MSG_RATCHET_RESP;
-            if (global_license_revoked()) {
-                const uint8_t status = 4;
-                send_all(cli_fd, &response, 1);
-                send_all(cli_fd, &status, 1);
-                break;
-            }
-            // A revocation caused by another connection for the same enrolled
-            // fingerprint applies to this device's other live sessions as well.
-            if (db_client_is_revoked(client_fp_key)) {
-                const uint8_t status = 9;
-                send_all(cli_fd, &response, 1);
-                send_all(cli_fd, &status, 1);
-                break;
-            }
-
-            std::vector<uint8_t> hb_msg;
-            hb_msg.reserve(40);
-            hb_msg.insert(hb_msg.end(), reinterpret_cast<const uint8_t*>(&net_seq),
-                          reinterpret_cast<const uint8_t*>(&net_seq) + 8);
-            hb_msg.insert(hb_msg.end(), recv_chal, recv_chal + 32);
-            if (!verify_token_sig(session_client_pub, hb_msg, token_hb_sig)) {
-                std::cout << "[SECURITY] Invalid heartbeat signature from [" << client_ip
-                          << "]; rejecting without revoking client.\n";
-                const uint8_t status = 5;
-                send_all(cli_fd, &response, 1);
-                send_all(cli_fd, &status, 1);
-                break;
-            }
-
-            if (last_ratchet_resp_ms > 0) {
-                const int64_t gap = steady_ms_now() - last_ratchet_resp_ms;
-                int64_t residual = gap - HB_EXPECTED_INTERVAL_MS;
-                if (residual < 0) residual = 0;
-                if (VERBOSE_TIMER || residual > static_cast<int64_t>(TOKEN_RESPONSE_MAX_MS)) {
-                    std::cout << "[TIMER] HB residual=" << residual << " ms interval_gap=" << gap
-                              << " (budget=" << TOKEN_RESPONSE_MAX_MS << ") from [" << client_ip << "]\n";
-                }
-                if (residual > static_cast<int64_t>(TOKEN_RESPONSE_MAX_MS)) {
-                    const int hints = db_add_latency_hint(client_ip, static_cast<uint32_t>(residual));
-                    std::cout << "[HINT] Slow heartbeat residual from [" << client_ip << "] hints="
-                              << hints << "/" << TOKEN_HINT_STRIKES_MAX << "\n";
-                    if (hints >= TOKEN_HINT_STRIKES_MAX) {
-                        const uint8_t status = 11;
-                        send_all(cli_fd, &response, 1);
-                        send_all(cli_fd, &status, 1);
-                        release_active_slot();
-                        break;
-                    }
-                } else {
-                    db_decay_latency_hint(client_ip);
-                }
-            }
-
-            if (seq != expected_seq || memcmp(recv_chal, expected_ratchet_challenge, 32) != 0) {
-                std::cout << "[CRITICAL CLONE ALERT] Session mismatch for client fp="
-                          << client_fp_key.substr(0, std::min<size_t>(48, client_fp_key.size()))
-                          << " seq=" << seq << " expected=" << expected_seq << "\n";
-                db_mark_client_revoked(client_fp_key); // revoke only this enrolled client
-                const uint8_t status = 3;
-                send_all(cli_fd, &response, 1);
-                send_all(cli_fd, &status, 1);
-                break;
-            }
-
-            ++expected_seq;
-            if (RAND_bytes(expected_ratchet_challenge, sizeof(expected_ratchet_challenge)) != 1) break;
-            const uint64_t next_seq = expected_seq;
-            const uint64_t net_next_seq = to_be64(next_seq);
-            std::vector<uint8_t> ack_blob;
-            ack_blob.reserve(40);
-            ack_blob.insert(ack_blob.end(), reinterpret_cast<const uint8_t*>(&net_next_seq),
-                            reinterpret_cast<const uint8_t*>(&net_next_seq) + 8);
-            ack_blob.insert(ack_blob.end(), expected_ratchet_challenge, expected_ratchet_challenge + 32);
-            const auto ack_sig = sign_with_server_master(server_master_priv, ack_blob);
-            if (ack_sig.empty() || ack_sig.size() > 1024) break;
-            const uint8_t status = 0;
-            const uint16_t net_ack_sig_len = htons(static_cast<uint16_t>(ack_sig.size()));
-            std::vector<uint8_t> ack_packet;
-            ack_packet.reserve(44 + ack_sig.size());
-            ack_packet.push_back(response);
-            ack_packet.push_back(status);
-            ack_packet.insert(ack_packet.end(), reinterpret_cast<const uint8_t*>(&net_next_seq),
-                              reinterpret_cast<const uint8_t*>(&net_next_seq) + 8);
-            ack_packet.insert(ack_packet.end(), expected_ratchet_challenge,
-                              expected_ratchet_challenge + 32);
-            ack_packet.insert(ack_packet.end(), reinterpret_cast<const uint8_t*>(&net_ack_sig_len),
-                              reinterpret_cast<const uint8_t*>(&net_ack_sig_len) + 2);
-            ack_packet.insert(ack_packet.end(), ack_sig.begin(), ack_sig.end());
-            if (!send_all(cli_fd, ack_packet.data(), ack_packet.size())) break;
-            last_ratchet_resp_ms = steady_ms_now();
-            if (VERBOSE_TIMER)
-                std::cout << "[TOKEN HEARTBEAT OK] Client [" << client_ip << "] Seq=" << next_seq << "\n";
         }
         else if (msg_type == MSG_SECURITY_EVENT) {
             uint16_t net_code = 0;
@@ -2016,14 +1812,13 @@ public:
         cv.notify_all();
         for (auto& t : workers) if (t.joinable()) t.join();
     }
-    bool submit(std::function<void()> fn) {
+    void submit(std::function<void()> fn) {
         {
             std::lock_guard<std::mutex> lk(mu);
-            if (jobs.size() >= 256) return false;
+            if (jobs.size() > 256) return; // drop under load
             jobs.push(std::move(fn));
         }
         cv.notify_one();
-        return true;
     }
 private:
     std::vector<std::thread> workers;
@@ -2133,11 +1928,10 @@ int main(int argc, char* argv[]) {
     std::string bind_ip = "0.0.0.0";
     uint16_t listen_port = 4444;
     std::string master_priv_cli;
-    bool allow_benchmark_modes_cli = false;
 
-    // Safe lab defaults: only the two VSL variants requested for this rollout.
+    // Safe lab defaults: only the two vvvv variants requested for this rollout.
     // Additional product:variant pairs can be enabled without recompiling.
-    std::set<std::string> enabled_variants = {"vsl:vsl-c", "vsl:vsl-u"};
+    std::set<std::string> enabled_variants = {"vvvv:vvvv-c", "vvvv:vvvv-u"};
     if (const char* activation_env = std::getenv("LIC_ACTIVATION_CODE"))
         g_lic.activation_code = activation_env;
 
@@ -2148,6 +1942,7 @@ int main(int argc, char* argv[]) {
         }
         return argv[++i];
     };
+
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -2201,19 +1996,14 @@ int main(int argc, char* argv[]) {
             const long v = std::strtol(need_value(i, arg).c_str(), nullptr, 10);
             if (v < 1 || v > 256) { std::cerr << "[-] Invalid --workers\n"; return 2; }
             SERVER_WORKERS = static_cast<size_t>(v);
-        } else if (arg == "--verbose-timer") {
-            VERBOSE_TIMER = true;
-        } else if (arg == "--allow-benchmark-modes") {
-            allow_benchmark_modes_cli = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: " << argv[0] << " --products-dir PATH [options]\n"
-                      << "  --enable-variant PRODUCT:VARIANT  (default vsl:vsl-c and vsl:vsl-u)\n"
+                      << "  --enable-variant PRODUCT:VARIANT  (default vvvv:vvvv-c and vvvv:vvvv-u)\n"
                       << "  --disable-variant PRODUCT:VARIANT (remove a default/selected pair)\n"
                       << "  --activation-code CODE             (or LIC_ACTIVATION_CODE env)\n"
                       << "  --master-priv PATH --client-pub PATH --unwrap-pub PATH\n"
                       << "  --allowed-ip IP | --clear-allowed-ip\n"
-                      << "  --bind IP --port N --max-clients N --max-sessions N --workers N\n"
-                      << "  --allow-benchmark-modes  (DANGEROUS: lab-only, requires private --bind IP)\n";
+                      << "  --bind IP --port N --max-clients N --max-sessions N --workers N\n";
             return 0;
         } else {
             std::cerr << "[-] Unknown option: " << arg << "\n";
@@ -2225,30 +2015,12 @@ int main(int argc, char* argv[]) {
         std::cerr << "[-] --products-dir is required\n";
         return 2;
     }
-    if (allow_benchmark_modes_cli) {
-        in_addr parsed{};
-        if (inet_pton(AF_INET, bind_ip.c_str(), &parsed) != 1) {
-            std::cerr << "[-] --allow-benchmark-modes requires an explicit private IPv4 --bind address\n";
-            return 2;
-        }
-        const uint32_t ip = ntohl(parsed.s_addr);
-        const bool is_private = ((ip >> 24) == 10) ||
-            ((ip >> 20) == 0xAC1) || // 172.16.0.0/12
-            ((ip >> 16) == 0xC0A8);  // 192.168.0.0/16
-        if (!is_private) {
-            std::cerr << "[-] Refusing benchmark modes on non-private bind address " << bind_ip << "\n";
-            return 2;
-        }
-        g_allow_benchmark_modes = true;
-        std::cerr << "[BENCH SECURITY WARNING] Unauthenticated / reduced-security execution profiles ENABLED; "
-                     "use only in an isolated lab.\n";
-    }
     if (g_lic.activation_code.empty()) {
         std::cerr << "[-] Set LIC_ACTIVATION_CODE or pass --activation-code. No activation code is hardcoded.\n";
         return 2;
     }
 
-    // v5 dual-key options remain supported as before.
+    // v5: Load dual public keys when provided
     auto load_pubkey = [](const std::string& path) -> EVP_PKEY* {
         if (path.empty()) return nullptr;
         FILE* f = fopen(path.c_str(), "r");
@@ -2261,6 +2033,7 @@ int main(int argc, char* argv[]) {
         if (!p) std::cerr << "[-] Failed to parse public key: " << path << "\n";
         return p;
     };
+
     if (!client_pub_path.empty()) {
         g_client_auth_pub = load_pubkey(client_pub_path);
         if (!g_client_auth_pub) return 1;
@@ -2269,88 +2042,92 @@ int main(int argc, char* argv[]) {
     if (!unwrap_pub_path.empty()) {
         g_product_unwrap_pub = load_pubkey(unwrap_pub_path);
         if (!g_product_unwrap_pub) return 1;
-        g_use_rsa_unwrap = true;
         std::cout << "[*] Loaded product UNWRAP public key: " << unwrap_pub_path << "\n";
+        g_use_rsa_unwrap = true;
     }
     if (g_client_auth_pub && g_product_unwrap_pub) {
-        const std::string fp1 = pubkey_fingerprint_hex(g_client_auth_pub);
-        const std::string fp2 = pubkey_fingerprint_hex(g_product_unwrap_pub);
+        std::string fp1 = pubkey_fingerprint_hex(g_client_auth_pub);
+        std::string fp2 = pubkey_fingerprint_hex(g_product_unwrap_pub);
         if (!fp1.empty() && fp1 == fp2) {
-            std::cerr << "[SECURITY] client-pub and unwrap-pub are the SAME key.\n";
+            std::cerr << "[SECURITY] client-pub and unwrap-pub are the SAME key. "
+                         "Production requires two distinct token key objects.\n";
             return 1;
         }
         std::cout << "[*] Dual-key check OK (distinct fingerprints)\n";
     }
 
-    const char* db_path = std::getenv("LICENSE_DB_PATH");
+    const char* db_path = getenv("LICENSE_DB_PATH");
     if (!db_path || !*db_path) db_path = "license.db";
     if (!db_open(db_path)) {
-        std::cerr << "[-] Failed to open/migrate license database\n";
+        std::cerr << "[-] Failed to open license database\n";
         return 1;
     }
-    std::cout << "[*] License database: " << db_path << " (SQLite)\n";
+    std::cout << "[*] License database: " << db_path << " (SQLite; schema is PostgreSQL-portable)\n";
+
     if (load_license_state()) {
-        std::cout << "[*] Restored global license state (revoked=" << g_lic.revoked
-                  << ", allowed_ip=" << (g_lic.allowed_ip.empty() ? "<any>" : g_lic.allowed_ip) << ")\n";
+        std::cout << "[*] Restored license state from DB"
+                  << " (enrolled=" << g_lic.enrolled
+                  << ", revoked=" << g_lic.revoked
+                  << ", activation_used=" << g_lic.activation_code_used
+                  << ", allowed_ip=" << g_lic.allowed_ip << ")\n";
     } else {
-        std::cout << "[*] No previous global license state; initialized fresh.\n";
-    }
-    if (clear_allowed_ip && allowed_ip_cli_set) {
-        std::cerr << "[-] Use either --allowed-ip or --clear-allowed-ip, not both.\n";
-        return 2;
-    }
-    if (clear_allowed_ip) g_lic.allowed_ip.clear();
-    else if (allowed_ip_cli_set) g_lic.allowed_ip = allowed_ip_cli;
-    if (clear_allowed_ip || allowed_ip_cli_set) {
-        std::lock_guard<std::mutex> state_lock(g_mtx);
-        if (!save_license_state_locked())
-            std::cerr << "[!] Warning: could not persist the requested allowed-IP setting\n";
-    }
-    if (g_allow_benchmark_modes && g_lic.allowed_ip.empty()) {
-        std::cerr << "[-] --allow-benchmark-modes also requires --allowed-ip CLIENT_IP\n";
-        return 2;
+        std::cout << "[*] No previous enrollment in DB – starting fresh.\n";
     }
 
-    // Retain the old optional provisioning file behavior (per-session AUTH still
-    // verifies the presented ephemeral public key in the existing protocol).
+    // Optional pre-provisioned hardware token public key (SPKI DER).
+    // Only applied if state did not already restore a registered key.
     if (g_lic.registered_token_pub_der.empty()) {
-        const auto pre = read_file("allowed_token_pub.der");
+        auto pre = read_file("allowed_token_pub.der");
         if (!pre.empty()) {
-            g_lic.registered_token_pub_der = pre;
-            std::cout << "[*] Loaded optional legacy allowed_token_pub.der (" << pre.size() << " bytes).\n";
+            g_lic.registered_token_pub_der = std::move(pre);
+            std::cout << "[*] Loaded pre-provisioned token public key ("
+                      << g_lic.registered_token_pub_der.size() << " bytes). "
+                      << "First enrollment will require this exact key.\n";
         } else {
-            std::cout << "[!] No allowed_token_pub.der found; using the existing per-session signed AUTH key flow.\n";
+            std::cout << "[!] No allowed_token_pub.der found. First client token key will be trusted "
+                         "(less secure – provision the real token key for production).\n";
         }
     }
 
     // Load the catalog before listening; every selected release is thereafter immutable.
     if (!load_product_catalog(products_dir, enabled_variants, g_catalog)) return 1;
 
-    // Server master private key: CLI first, then existing conventional locations.
+
+    // Master private key: CLI --master-priv, else common locations
     FILE* priv_f = nullptr;
     std::string used_priv;
     std::vector<std::string> priv_try;
     if (!master_priv_cli.empty()) priv_try.push_back(master_priv_cli);
     priv_try.push_back("keys/server_master_priv.pem");
     priv_try.push_back("server_master_priv.pem");
+    // Dedup while preserving order
+    {
+        std::vector<std::string> uniq;
+        for (const auto& p : priv_try) {
+            if (std::find(uniq.begin(), uniq.end(), p) == uniq.end())
+                uniq.push_back(p);
+        }
+        priv_try.swap(uniq);
+    }
     for (const auto& p : priv_try) {
         priv_f = fopen(p.c_str(), "r");
         if (priv_f) { used_priv = p; break; }
     }
     if (!priv_f) {
-        std::cerr << "[-] server master private key not found (use --master-priv).\n";
+        std::cerr << "[-] server master private key not found!\n"
+                  << "    Tried: server_master_priv.pem, keys/server_master_priv.pem\n"
+                  << "    Or pass: --master-priv /path/to/server_master_priv.pem\n";
         return 1;
     }
     std::cout << "[*] Loading server master key: " << used_priv << "\n";
     EVP_PKEY* server_master_priv = PEM_read_PrivateKey(priv_f, nullptr, nullptr, nullptr);
     fclose(priv_f);
     if (!server_master_priv) {
-        std::cerr << "[-] Failed to parse server master private key.\n";
+        std::cerr << "[-] Failed to parse master private key: " << used_priv << "\n";
         return 1;
     }
 
-    const int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv_fd < 0) { perror("[-] socket"); return 1; }
+    int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
     setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     sockaddr_in addr{};
@@ -2360,16 +2137,15 @@ int main(int argc, char* argv[]) {
         std::cerr << "[-] Invalid --bind address: " << bind_ip << "\n";
         return 1;
     }
-    if (bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+
+    if (bind(srv_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
         perror("[-] bind failed");
         return 1;
     }
-    if (listen(srv_fd, 128) < 0) {
-        perror("[-] listen failed");
-        return 1;
-    }
+    listen(srv_fd, 64);
 
-    ThreadPool pool(SERVER_WORKERS);
+    ThreadPool pool(8);
+
     std::cout << "=====================================================================\n";
     std::cout << "[*] Licensing v5.1 Multi-Product / Multi-Variant License Server\n";
     std::cout << "[*] Products directory : " << fs::canonical(products_dir).string() << "\n";
@@ -2382,7 +2158,6 @@ int main(int argc, char* argv[]) {
     std::cout << "[*] Token response cap : " << TOKEN_RESPONSE_MAX_MS << " ms / "
               << TOKEN_HINT_STRIKES_MAX << " strikes\n";
     std::cout << "[*] Session keys       : X25519 ECDH; per-connection\n";
-    std::cout << "[*] Benchmark profiles : " << (g_allow_benchmark_modes ? "ENABLED (LAB ONLY)" : "disabled") << "\n";
     std::cout << "[*] Activation code    : configured (value not logged)\n";
     std::cout << "[*] Enabled catalog variants:\n";
     for (const auto& item : g_catalog) {
@@ -2391,34 +2166,29 @@ int main(int argc, char* argv[]) {
     }
     std::cout << "=====================================================================\n";
 
-    RateLimiter rate_limiter;
     while (true) {
         sockaddr_in cli_addr{};
         socklen_t cli_len = sizeof(cli_addr);
-        const int cli_fd = accept(srv_fd, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
-        if (cli_fd < 0) {
-            if (errno == EINTR) continue;
-            perror("[!] accept");
-            continue;
-        }
+        int cli_fd = accept(srv_fd, (sockaddr*)&cli_addr, &cli_len);
+        if (cli_fd < 0) continue;
+
         timeval tv{30, 0};
         setsockopt(cli_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(cli_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        char ip_str[INET_ADDRSTRLEN]{};
+        char ip_str[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &cli_addr.sin_addr, ip_str, sizeof(ip_str));
-        const std::string client_ip(ip_str);
-        if (!rate_limiter.allow(client_ip)) {
-            std::cout << "[RATE] Dropping connection from " << client_ip << "\n";
+        std::string cip(ip_str);
+
+        if (!g_rate_limiter.allow(cip)) {
+            std::cout << "[RATE] Dropping connection from " << cip << "\n";
             close(cli_fd);
             continue;
         }
-        if (!pool.submit([cli_fd, client_ip, server_master_priv]() {
-                handle_connection(cli_fd, client_ip, server_master_priv);
-            })) {
-            std::cout << "[BUSY] Worker queue full; dropping connection from " << client_ip << "\n";
-            close(cli_fd);
-        }
+
+        pool.submit([cli_fd, cip, server_master_priv]() {
+            handle_connection(cli_fd, cip, server_master_priv);
+        });
     }
     return 0;
 }
